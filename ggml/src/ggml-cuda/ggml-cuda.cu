@@ -1121,12 +1121,61 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+// Only transfers inside the active pinned sequence-state buffer can finish asynchronously.
+struct ggml_cuda_state_transfer {
+    uintptr_t base = 0;
+    size_t size = 0;
+    bool pending[GGML_CUDA_MAX_DEVICES] = {};
+
+    bool contains(const void * data, size_t width, size_t rows = 1, size_t pitch = 0) const {
+        const size_t offset = uintptr_t(data) - base;
+        return size && offset < size && rows && width <= size - offset &&
+            (rows == 1 || (pitch && rows - 1 <= (size - offset - width) / pitch));
+    }
+
+    bool contains_batch(const void * const * data, const size_t * sizes, size_t count) const {
+        if (!size) return false;
+        for (size_t i = 0; i < count; i++) {
+            if (sizes[i] && !contains(data[i], sizes[i])) return false;
+        }
+        return true;
+    }
+
+    void finish(int device, bool defer) {
+        if (defer) {
+            pending[device] = true;
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+    }
+};
+static thread_local ggml_cuda_state_transfer state_transfer;
+
+void ggml_cuda_arena_state_begin(void * data, size_t size) {
+    GGML_ASSERT(!state_transfer.base);
+    state_transfer.base = uintptr_t(data);
+    state_transfer.size = size;
+}
+
+void ggml_cuda_arena_state_end() {
+    int previous;
+    CUDA_CHECK(cudaGetDevice(&previous));
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        if (state_transfer.pending[i]) {
+            ggml_cuda_set_device(i);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+    }
+    CUDA_CHECK(cudaSetDevice(previous));
+    state_transfer = {};
+}
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    state_transfer.finish(ctx->device, !ctx->owned && state_transfer.contains(data, size));
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -1134,7 +1183,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    state_transfer.finish(ctx->device, !ctx->owned && state_transfer.contains(data, size));
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
@@ -1144,7 +1193,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    state_transfer.finish(ctx->device, !ctx->owned && state_transfer.contains(data, size, n_copies, stride_data));
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
@@ -1154,7 +1203,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    state_transfer.finish(ctx->device, !ctx->owned && state_transfer.contains(data, size, n_copies, stride_data));
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
@@ -1162,7 +1211,8 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
 
-    if (!ggml_cuda_pinned_memory_disabled() &&
+    const bool defer = !ctx->owned && state_transfer.contains_batch(data, sizes, n_tensors);
+    if (!defer && !ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
     }
@@ -1179,7 +1229,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
             cudaStreamPerThread));
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    state_transfer.finish(ctx->device, defer);
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
@@ -1187,7 +1237,8 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
 
-    if (!ggml_cuda_pinned_memory_disabled() &&
+    const bool defer = !ctx->owned && state_transfer.contains_batch(data, sizes, n_tensors);
+    if (!defer && !ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
     }
@@ -1204,7 +1255,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
             cudaStreamPerThread));
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    state_transfer.finish(ctx->device, defer);
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
@@ -4883,7 +4934,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (strcmp(name, "ggml_backend_cuda_get_arena_api_v1") == 0) {
+    if (strcmp(name, "ggml_backend_cuda_get_arena_api_v1") == 0 || strcmp(name, "ggml_backend_cuda_get_arena_api_v2") == 0) {
         const auto & info = ggml_cuda_info();
         for (int i = 0; i < info.device_count; i++) {
             if (info.devices[i].physical_device != i || !info.devices[i].vmm) {

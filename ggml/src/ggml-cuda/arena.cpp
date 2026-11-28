@@ -150,13 +150,16 @@ static const char * arena_restore(ggml_cuda_arena * arena, size_t scratch_offset
     CUdeviceptr scratch = arena->base + scratch_offset;
     for (size_t i = 0; i < n_local; ++i) {
         const auto & copy = local[i];
+        if (copy.scratch == SIZE_MAX) continue;
         ARENA_CHECK(copy_rows((void *) (scratch + copy.scratch), copy.width, (void *) (arena->base + copy.src),
                     copy.src_pitch, copy.width, copy.rows, cudaMemcpyDeviceToDevice, arena->stream));
     }
     for (size_t i = 0; i < n_local; ++i) {
         const auto & copy = local[i];
-        ARENA_CHECK(copy_rows((void *) (arena->base + copy.dst), copy.dst_pitch, (void *) (scratch + copy.scratch),
-                    copy.width, copy.width, copy.rows, cudaMemcpyDeviceToDevice, arena->stream));
+        const bool direct = copy.scratch == SIZE_MAX;
+        const auto src = direct ? arena->base + copy.src : scratch + copy.scratch;
+        ARENA_CHECK(copy_rows((void *) (arena->base + copy.dst), copy.dst_pitch, (void *) src,
+                    direct ? copy.src_pitch : copy.width, copy.width, copy.rows, cudaMemcpyDeviceToDevice, arena->stream));
     }
     for (size_t i = 0; i < n_upload; ++i) {
         const auto & copy = upload[i];
@@ -178,6 +181,8 @@ const ggml_cuda_arena_api * ggml_backend_cuda_get_arena_api() {
         [](void * ptr) { cudaFreeHost(ptr); },
         arena_snapshot,
         arena_restore,
+        ggml_cuda_arena_state_begin,
+        ggml_cuda_arena_state_end,
     };
     return &api;
 }

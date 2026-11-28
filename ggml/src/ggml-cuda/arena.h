@@ -6,7 +6,8 @@
 struct ggml_cuda_arena;
 
 struct ggml_cuda_arena_copy {
-    size_t src, dst, src_pitch, dst_pitch, width, rows, scratch;
+    size_t src, dst, src_pitch, dst_pitch, width, rows;
+    size_t scratch; // SIZE_MAX for a direct local copy
 };
 
 struct ggml_cuda_arena_span {
@@ -24,6 +25,12 @@ struct ggml_cuda_arena_api {
     const char * (*restore)(ggml_cuda_arena * arena, size_t scratch_offset,
             const ggml_cuda_arena_copy * local, size_t n_local, const void * uploads,
             const ggml_cuda_arena_copy * upload, size_t n_upload, const ggml_cuda_arena_span * gaps, size_t n_gaps);
+    // Keep data pinned until state_end drains the transfers on this thread.
+    void (*state_begin)(void * data, size_t size);
+    void (*state_end)();
 };
 
 const ggml_cuda_arena_api * ggml_backend_cuda_get_arena_api();
+
+void ggml_cuda_arena_state_begin(void * data, size_t size);
+void ggml_cuda_arena_state_end();

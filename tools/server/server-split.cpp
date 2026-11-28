@@ -154,6 +154,41 @@ static ggml_backend_buffer_t arena_alloc(ggml_backend_buffer_type_t buft, size_t
     return nullptr;
 }
 
+static void plan_local_copies(copy_plan & plan) {
+    auto & copies = plan.local_rows;
+    // Move toward lower addresses from the front and toward higher addresses from the back.
+    std::stable_sort(copies.begin(), copies.end(), [](const auto & a, const auto & b) {
+        const bool down_a = a.dst < a.src;
+        const bool down_b = b.dst < b.src;
+        if (down_a != down_b) return down_a;
+        return down_a ? a.src < b.src : a.src > b.src;
+    });
+
+    std::vector<ggml_cuda_arena_copy> direct, staged;
+    std::vector<std::pair<size_t, size_t>> written;
+    for (auto copy : copies) {
+        if (copy.src == copy.dst && (copy.rows == 1 || copy.src_pitch == copy.dst_pitch)) continue;
+        const size_t src_end = copy.src + (copy.rows - 1) * copy.src_pitch + copy.width;
+        const size_t dst_end = copy.dst + (copy.rows - 1) * copy.dst_pitch + copy.width;
+        // Staged sources are saved before any destination is written. Direct copies run first.
+        const bool overlaps = copy.src < dst_end && copy.dst < src_end;
+        const bool overwritten = std::any_of(written.begin(), written.end(), [&](const auto & span) {
+            return copy.src < span.second && span.first < src_end;
+        });
+        if (overlaps || overwritten) {
+            copy.scratch = plan.scratch_bytes;
+            plan.scratch_bytes += copy.width * copy.rows;
+            staged.push_back(copy);
+        } else {
+            copy.scratch = SIZE_MAX;
+            written.emplace_back(copy.dst, dst_end);
+            direct.push_back(copy);
+        }
+    }
+    copies = std::move(direct);
+    copies.insert(copies.end(), staged.begin(), staged.end());
+}
+
 static void build_tensor_plan(llama_model * tensor_model, llama_model * layer_model, int dst_phase) {
     const int n_devices = arenas.size();
     std::vector<std::vector<std::pair<size_t, size_t>>> occupied(n_devices);
@@ -209,8 +244,8 @@ static void build_tensor_plan(llama_model * tensor_model, llama_model * layer_mo
         auto add_local = [&](int j, size_t global, size_t local, size_t full_pitch, size_t part_pitch, size_t width, size_t rows) {
             if (!width || !rows) return;
             auto & plan = arenas[owner]->plans[dst_phase];
-            if (rows > (SIZE_MAX - plan.scratch_bytes) / width) throw std::runtime_error("weight staging size overflow");
-            ggml_cuda_arena_copy copy = {part_offset[j] + local, layer_offset + global, part_pitch, full_pitch, width, rows, plan.scratch_bytes};
+            if (rows > (SIZE_MAX - plan.moved) / width) throw std::runtime_error("weight staging size overflow");
+            ggml_cuda_arena_copy copy = {part_offset[j] + local, layer_offset + global, part_pitch, full_pitch, width, rows, 0};
             if (!dst_phase) {
                 std::swap(copy.src, copy.dst);
                 std::swap(copy.src_pitch, copy.dst_pitch);
@@ -230,7 +265,6 @@ static void build_tensor_plan(llama_model * tensor_model, llama_model * layer_mo
                 }
             }
             plan.local_rows.push_back(copy);
-            plan.scratch_bytes += width * rows;
             plan.moved += width * rows;
         };
         if (ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
@@ -273,6 +307,7 @@ static void build_tensor_plan(llama_model * tensor_model, llama_model * layer_mo
     for (int j = 0; j < n_devices; j++) {
         auto & arena = *arenas[j];
         auto & plan = arena.plans[dst_phase];
+        plan_local_copies(plan);
         std::sort(occupied[j].begin(), occupied[j].end());
         size_t end = 0;
         for (auto span : occupied[j]) {
@@ -281,8 +316,8 @@ static void build_tensor_plan(llama_model * tensor_model, llama_model * layer_mo
         }
         if (arena.weights[dst_phase] > end) plan.gaps.push_back({end, arena.weights[dst_phase] - end});
         for (auto span : plan.gaps) memset((char *) arena.shadow[dst_phase].data + span.offset, 0, span.size);
-        LOG_INF("hybrid: tensor plan GPU%d -> %s: local %.1f MiB, upload %.1f MiB, %zu local spans, %zu upload spans\n", j,
-            dst_phase ? "layer" : "tensor", plan.moved / 1048576.0, plan.uploaded / 1048576.0, plan.local_rows.size(), plan.upload_rows.size());
+        LOG_INF("hybrid: tensor plan GPU%d -> %s: local %.1f MiB (%.1f MiB staged), upload %.1f MiB, %zu local spans, %zu upload spans\n", j,
+            dst_phase ? "layer" : "tensor", plan.moved / 1048576.0, plan.scratch_bytes / 1048576.0, plan.uploaded / 1048576.0, plan.local_rows.size(), plan.upload_rows.size());
     }
 }
 
@@ -326,7 +361,8 @@ struct server_split_impl final : server_split {
     pinned_bytes state_draft;
     double prefill_ms[2] = {};
     double weight_ms[2] = {};
-    double state_ms_per_byte = 1.0 / (4 * 1024 * 1024);
+    double state_fixed_ms[2] = {};
+    double state_ms_per_byte[2] = { 1.0 / (4 * 1024 * 1024), 1.0 / (4 * 1024 * 1024) };
     size_t state_bytes_per_token = 0;
     bool broken = false;
     bool owns_arenas = false;
@@ -391,6 +427,15 @@ struct server_split_impl final : server_split {
         }
     }
 
+    static size_t transfer_state(llama_context * ctx, pinned_bytes & buffer, size_t bytes, bool restore) {
+        struct transfer_scope {
+            transfer_scope(void * data, size_t size) { arena_api->state_begin(data, size); }
+            ~transfer_scope() { arena_api->state_end(); }
+        } scope(buffer.data, bytes);
+        auto * data = static_cast<uint8_t *>(buffer.data);
+        return restore ? llama_state_seq_set_data(ctx, data, bytes, 0) : llama_state_seq_get_data(ctx, data, bytes, 0);
+    }
+
     void switch_to(int dst) {
         if (phase == dst) return;
         // A failed migration cannot leave either context available for inference.
@@ -399,14 +444,14 @@ struct server_split_impl final : server_split {
         llama_synchronize(context());
         size_t bytes = llama_state_seq_get_size(context(), 0);
         if (bytes > state.size) state.resize(std::max(bytes, state.size * 2));
-        if (llama_state_seq_get_data(context(), (uint8_t *) state.data, bytes, 0) != bytes) throw std::runtime_error("hybrid state export failed");
+        if (transfer_state(context(), state, bytes, /*restore=*/ false) != bytes) throw std::runtime_error("hybrid state export failed");
         size_t bytes_draft = 0;
         std::vector<uint8_t> spec_state;
         if (draft_context()) {
             llama_synchronize(draft_context());
             bytes_draft = llama_state_seq_get_size(draft_context(), 0);
             if (bytes_draft > state_draft.size) state_draft.resize(std::max(bytes_draft, state_draft.size * 2));
-            if (llama_state_seq_get_data(draft_context(), (uint8_t *) state_draft.data, bytes_draft, 0) != bytes_draft ||
+            if (transfer_state(draft_context(), state_draft, bytes_draft, /*restore=*/ false) != bytes_draft ||
                     !common_speculative_get_state(speculative(), 0, spec_state)) throw std::runtime_error("hybrid MTP state export failed");
         }
         double exported = now_ms();
@@ -419,11 +464,11 @@ struct server_split_impl final : server_split {
         double copied = now_ms();
         phase = dst;
         llama_memory_clear(llama_get_memory(context()), true);
-        if (llama_state_seq_set_data(context(), (uint8_t *) state.data, bytes, 0) != bytes) throw std::runtime_error("hybrid state import failed");
+        if (transfer_state(context(), state, bytes, /*restore=*/ true) != bytes) throw std::runtime_error("hybrid state import failed");
         llama_synchronize(context());
         if (draft_context()) {
             llama_memory_clear(llama_get_memory(draft_context()), true);
-            if (llama_state_seq_set_data(draft_context(), (uint8_t *) state_draft.data, bytes_draft, 0) != bytes_draft) throw std::runtime_error("hybrid MTP state import failed");
+            if (transfer_state(draft_context(), state_draft, bytes_draft, /*restore=*/ true) != bytes_draft) throw std::runtime_error("hybrid MTP state import failed");
             llama_synchronize(draft_context());
             common_speculative_set_state(speculative(), 0, spec_state);
             if (!dst) common_speculative_begin(speculative(), 0, {});
@@ -431,7 +476,13 @@ struct server_split_impl final : server_split {
         bytes += bytes_draft;
         double end = now_ms();
         weight_ms[dst] = copied - exported;
-        if (bytes > 1024 * 1024) state_ms_per_byte = std::max(state_ms_per_byte, (exported - start + end - copied) / bytes);
+        const double state_ms = (exported - start) + (end - copied);
+        if (bytes <= 1024 * 1024) {
+            state_fixed_ms[dst] = state_ms;
+        } else {
+            const double ms_per_byte = std::max(0.0, state_ms - state_fixed_ms[dst]) / bytes;
+            state_ms_per_byte[dst] = 0.75 * state_ms_per_byte[dst] + 0.25 * ms_per_byte;
+        }
         broken = false;
         LOG_INF("hybrid: switched to %s in %.1f ms (weights %.1f ms, state %.1f MiB)\n", dst ? "layer" : "tensor", end - start, weight_ms[dst], bytes / 1048576.0);
     }
@@ -456,10 +507,12 @@ struct server_split_impl final : server_split {
         if (!prefill) { switch_to(0); return; }
         if (phase == 1) return;
         double saving = remaining * std::max(0.0, prefill_ms[0] - prefill_ms[1]);
-        size_t bytes = llama_state_seq_get_size(context(), 0);
-        if (draft_context()) bytes += llama_state_seq_get_size(draft_context(), 0);
+        const double fixed_cost = weight_ms[0] + weight_ms[1] + state_fixed_ms[0] + state_fixed_ms[1];
+        if (saving <= 1.25 * fixed_cost) return;
+        size_t bytes = state_size();
         // Account for growing KV state and require headroom over the measured break-even point.
-        double cost = weight_ms[0] + weight_ms[1] + 50 + (2.0 * bytes + double(remaining) * state_bytes_per_token) * state_ms_per_byte;
+        const double return_bytes = bytes + double(remaining) * state_bytes_per_token;
+        double cost = fixed_cost + bytes * state_ms_per_byte[1] + return_bytes * state_ms_per_byte[0];
         LOG_INF("hybrid: prefill remaining %zu, estimated saving %.1f ms, round trip %.1f ms: %s\n", remaining, saving, cost, saving > 1.25 * cost ? "layer" : "tensor");
         if (saving > 1.25 * cost) switch_to(1);
     }
@@ -498,7 +551,7 @@ struct server_split_impl final : server_split {
         if (!(placement >> std::ws).eof()) throw std::runtime_error("unexpected data after hybrid prefill layer proportions");
         devices.push_back(nullptr);
         if (!params.devices.empty() && params.devices != devices) throw std::runtime_error("hybrid prefill requires all CUDA devices in backend order");
-        auto get_api = (decltype(&ggml_backend_cuda_get_arena_api)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_arena_api_v1");
+        auto get_api = (decltype(&ggml_backend_cuda_get_arena_api)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_arena_api_v2");
         if (!get_api) throw std::runtime_error("hybrid prefill requires a CUDA backend with VMM support on all devices in physical device order");
         arena_api = get_api();
         from_ptr = (from_ptr_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_buffer_from_ptr");
