@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -359,11 +360,7 @@ struct server_split_impl final : server_split {
     common_speculative_ptr specs[2];
     pinned_bytes state;
     pinned_bytes state_draft;
-    double prefill_ms[2] = {};
-    double weight_ms[2] = {};
-    double state_fixed_ms[2] = {};
-    double state_ms_per_byte[2] = { 1.0 / (4 * 1024 * 1024), 1.0 / (4 * 1024 * 1024) };
-    size_t state_bytes_per_token = 0;
+    int64_t base_tokens = 0;
     bool broken = false;
     bool owns_arenas = false;
     bool had_pipeline_env = false;
@@ -393,10 +390,6 @@ struct server_split_impl final : server_split {
 
     llama_context * draft_context() const override { return draft_loaded[phase] ? draft_loaded[phase]->context() : nullptr; }
     common_speculative * speculative() const override { return specs[phase].get(); }
-
-    size_t state_size() const {
-        return llama_state_seq_get_size(context(), 0) + (draft_context() ? llama_state_seq_get_size(draft_context(), 0) : 0);
-    }
 
     void snapshot_model() {
         for (auto & arena : arenas) {
@@ -475,16 +468,8 @@ struct server_split_impl final : server_split {
         }
         bytes += bytes_draft;
         double end = now_ms();
-        weight_ms[dst] = copied - exported;
-        const double state_ms = (exported - start) + (end - copied);
-        if (bytes <= 1024 * 1024) {
-            state_fixed_ms[dst] = state_ms;
-        } else {
-            const double ms_per_byte = std::max(0.0, state_ms - state_fixed_ms[dst]) / bytes;
-            state_ms_per_byte[dst] = 0.75 * state_ms_per_byte[dst] + 0.25 * ms_per_byte;
-        }
         broken = false;
-        LOG_INF("hybrid: switched to %s in %.1f ms (weights %.1f ms, state %.1f MiB)\n", dst ? "layer" : "tensor", end - start, weight_ms[dst], bytes / 1048576.0);
+        LOG_INF("hybrid: switched to %s in %.1f ms (weights %.1f ms, state %.1f MiB)\n", dst ? "layer" : "tensor", end - start, copied - exported, bytes / 1048576.0);
     }
 
     void external_begin() override {
@@ -502,23 +487,9 @@ struct server_split_impl final : server_split {
         shared_pool(true);
     }
 
-    void prepare(bool prefill, size_t remaining) override {
+    void prepare(int64_t uncached, int64_t cached) override {
         if (broken) throw std::runtime_error("hybrid migration failed; reload the model");
-        if (!prefill) { switch_to(0); return; }
-        if (phase == 1) return;
-        double saving = remaining * std::max(0.0, prefill_ms[0] - prefill_ms[1]);
-        const double fixed_cost = weight_ms[0] + weight_ms[1] + state_fixed_ms[0] + state_fixed_ms[1];
-        if (saving <= 1.25 * fixed_cost) return;
-        size_t bytes = state_size();
-        // Account for growing KV state and require headroom over the measured break-even point.
-        const double return_bytes = bytes + double(remaining) * state_bytes_per_token;
-        double cost = fixed_cost + bytes * state_ms_per_byte[1] + return_bytes * state_ms_per_byte[0];
-        LOG_INF("hybrid: prefill remaining %zu, estimated saving %.1f ms, round trip %.1f ms: %s\n", remaining, saving, cost, saving > 1.25 * cost ? "layer" : "tensor");
-        if (saving > 1.25 * cost) switch_to(1);
-    }
-
-    void observe(size_t tokens, double ms) override {
-        if (tokens >= 128) prefill_ms[phase] = 0.9 * prefill_ms[phase] + 0.1 * ms / tokens;
+        switch_to(uncached > base_tokens + cached / 32 ? 1 : 0);
     }
 
     void init(common_params & params, const std::map<ggml_backend_dev_t, size_t> & reserved) {
@@ -576,6 +547,7 @@ struct server_split_impl final : server_split {
             buft->iface.alloc_buffer = arena_alloc;
             buft->iface.get_alignment = arena_alignment;
         }
+        double prefill_ms[2];
         for (phase = 0; phase < 2; phase++) {
             common_params p = params;
             p.fit_params = false;
@@ -620,17 +592,15 @@ struct server_split_impl final : server_split {
                 if (speculative() && !common_speculative_process(speculative(), batch)) throw std::runtime_error("hybrid MTP calibration failed");
                 if (draft_context()) llama_synchronize(draft_context());
             };
-            for (int run = 0; run < 2; run++) {
-                clear();
-                double start = now_ms();
-                warm(n);
-                prefill_ms[phase] = (now_ms() - start) / n;
-            }
-            size_t bytes_prefill = state_size();
+            clear();
+            warm(n);
             warm(1);
-            size_t bytes_decode = state_size();
-            if (bytes_decode >= bytes_prefill) state_bytes_per_token = std::max(state_bytes_per_token, bytes_decode - bytes_prefill);
             if (mtp) warm(std::min(n, 1 + p.speculative.draft.n_max));
+            clear();
+            const int n_batches = 3;
+            const double start = now_ms();
+            for (int i = 0; i < n_batches; i++) warm(n);
+            prefill_ms[phase] = (now_ms() - start) / n_batches / n;
             clear();
             if (!phase) {
                 params.sampling = p.sampling;
@@ -656,9 +626,16 @@ struct server_split_impl final : server_split {
         }
         LOG_INF("hybrid: retained upload buffers %.1f MiB pinned; full weight snapshots released\n", retained / 1048576.0);
         phase = 1;
+        const double start = now_ms();
         switch_to(0);
         switch_to(1);
-        LOG_INF("hybrid: calibrated tensor %.3f ms/token, layer %.3f ms/token; initial prefill uses layer\n", prefill_ms[0], prefill_ms[1]);
+        const double round_trip_ms = now_ms() - start;
+        const double saving = prefill_ms[0] - prefill_ms[1];
+        base_tokens = llama_n_ctx(context());
+        if (saving > 0) {
+            base_tokens = int64_t(std::min<double>(base_tokens, round_trip_ms / saving));
+        }
+        LOG_INF("hybrid: calibrated tensor %.3f ms/token, layer %.3f ms/token, round trip %.1f ms, base threshold %" PRId64 " tokens\n", prefill_ms[0], prefill_ms[1], round_trip_ms, base_tokens);
     }
 };
 }

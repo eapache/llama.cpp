@@ -107,7 +107,7 @@ The equivalent environment variable is `LLAMA_ARG_HYBRID_PREFILL=57,9`. This is 
 
 Startup loads and calibrates both layouts into shared CUDA arenas. Each GPU arena grows to fit the larger memory requirement of the two layouts on that GPU. Both layouts use the configured batch and microbatch sizes. The image projector uses separate allocations, with its estimated peak memory reserved before loading the language model.
 
-The first prompt uses layer mode. Before generation, the server migrates sequence state and switches to tensor mode. Later prefills use layer mode only when estimated prefill savings exceed the round-trip migration cost by 25 percent. Timings update this estimate as requests run. Small prompts can be slower because migration has a fixed cost.
+At startup the server measures sustained prefill time per token in each layout and the time for an empty-state round trip. Dividing the round-trip time by the per-token saving gives a base threshold. At prompt start the server uses layer mode when the uncached token count exceeds the base threshold plus one token per 32 cached tokens. If tensor prefill is as fast or faster, all prompts use tensor mode. Generation uses tensor mode.
 
 MTP requires one draft head with independent KV memory. Switching migrates both caches and the pending hidden row. Multi-head MTP, shared target/draft KV memory, audio, adapters, and external draft models are unsupported.
 

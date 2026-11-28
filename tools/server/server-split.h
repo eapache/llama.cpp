@@ -10,10 +10,9 @@ struct server_split {
     virtual llama_context * context() const = 0;
     virtual llama_context * draft_context() const = 0;
     virtual common_speculative * speculative() const = 0;
-    virtual void prepare(bool prefill, size_t remaining) = 0;
+    virtual void prepare(int64_t uncached, int64_t cached) = 0;
     virtual void external_begin() = 0;
     virtual void external_end() = 0;
-    virtual void observe(size_t tokens, double ms) = 0;
 };
 
 std::unique_ptr<server_split> server_split_init(common_params & params, const std::map<ggml_backend_dev_t, size_t> & reserved);

@@ -3787,7 +3787,7 @@ private:
     void pre_decode() {
         // Switch before drafting and saving speculative checkpoints.
         if (split && llama_get_model(ctx_tgt) != model_tgt && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.state == SLOT_STATE_GENERATING; })) {
-            prepare_split(false, 0);
+            prepare_split(0, 0);
         }
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -4044,7 +4044,8 @@ private:
                     const auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
-                    if (slot.state == SLOT_STATE_STARTED) {
+                    const bool starting_prompt = slot.state == SLOT_STATE_STARTED;
+                    if (starting_prompt) {
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -4365,6 +4366,11 @@ private:
 
                     slot.mem.seq_rm(slot.id, p0, -1);
 
+                    if (split && starting_prompt) {
+                        const int64_t cached = slot.prompt.n_tokens();
+                        prepare_split(slot.task->n_tokens() - cached, cached);
+                    }
+
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
                     if (slot.task->n_tokens_shared > 0) {
@@ -4429,10 +4435,6 @@ private:
                             input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL // encountered a text token
                         ) {
                             break;
-                        }
-
-                        if (split) {
-                            prepare_split(true, slot.task->n_tokens() - slot.prompt.n_tokens());
                         }
 
                         // process the mtmd chunk
@@ -4677,9 +4679,9 @@ private:
         return true;
     }
 
-    bool prepare_split(bool prefill, size_t remaining) {
-        queue_tasks.yield_to_queue([&]() { split->prepare(prefill, remaining); });
-        if (ctx_tgt == split->context()) return false;
+    void prepare_split(int64_t uncached, int64_t cached) {
+        queue_tasks.yield_to_queue([&]() { split->prepare(uncached, cached); });
+        if (ctx_tgt == split->context()) return;
         ctx_tgt = split->context();
         ctx_dft = split->draft_context();
         spec = split->speculative();
@@ -4692,7 +4694,6 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
         }
         batch.view = common_batch(ctx_tgt);
-        return true;
     }
 
     // returns true = success ; false = retry with smaller batch size
@@ -4722,20 +4723,6 @@ private:
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
             }
         }
-
-        bool hybrid_prompt = split != nullptr;
-        if (split) {
-            size_t remaining = batch.size() - off;
-            for (int i = off; i < off + batch.view.size(); ++i) hybrid_prompt &= batch.tokens[i].is_prompt;
-            for (const auto & slot : slots) {
-                if (slot.task && slot.state == SLOT_STATE_PROCESSING_PROMPT) {
-                    remaining += std::max<int64_t>(0, int64_t(slot.task->n_tokens()) - slot.prompt.n_tokens());
-                }
-            }
-            const int count = batch.view.size();
-            if (prepare_split(hybrid_prompt, remaining)) batch.render(off, count);
-        }
-        const int64_t hybrid_start = ggml_time_us();
 
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
@@ -4822,8 +4809,6 @@ private:
                 throw std::runtime_error("failed to process speculative batch");
             }
         }
-
-        if (hybrid_prompt) split->observe(batch.view.size(), (ggml_time_us() - hybrid_start) / 1000.0);
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {
