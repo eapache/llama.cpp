@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "../../src/llama-ext.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -363,7 +364,7 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, llama_kv_is_lazy_initial(ctx_tgt));
         if (cur == nullptr) {
             return false;
         }
@@ -1820,7 +1821,7 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt });
+            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, llama_kv_is_lazy_initial(slot.ctx_tgt) });
         }
         return res;
     }
@@ -3046,6 +3047,12 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    // Release idle sequences before a restore that can switch the shared pool back to its initial format.
+                    const bool cache_idle_first = plan.update_cache && params_base.cache_idle_slots && params_base.kv_unified &&
+                            (params_base.cache_type_k_initial != GGML_TYPE_COUNT || params_base.cache_type_v_initial != GGML_TYPE_COUNT);
+                    if (cache_idle_first) {
+                        cache_idle_slots(slot->id);
+                    }
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -3060,7 +3067,9 @@ private:
                         break; // drop the task
                     }
 
-                    cache_idle_slots();
+                    if (!cache_idle_first) {
+                        cache_idle_slots();
+                    }
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
