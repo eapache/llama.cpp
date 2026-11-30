@@ -92,8 +92,8 @@ public:
     llama_kv_cache_dsv4(
             const llama_model & model,
                          bool   no_alloc,
-                    ggml_type   type_k,
-                    ggml_type   type_v,
+          llama_kv_cache_type   type_k,
+          llama_kv_cache_type   type_v,
                          bool   v_trans,
                          bool   offload,
                          bool   swa_full,

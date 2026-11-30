@@ -1226,8 +1226,8 @@ size_t llama_dsv4_comp_state::total_size() const {
 llama_kv_cache_dsv4::llama_kv_cache_dsv4(
         const llama_model & model,
                      bool   no_alloc,
-                ggml_type   type_k,
-                ggml_type   type_v,
+      llama_kv_cache_type   type_k,
+      llama_kv_cache_type   type_v,
                      bool   v_trans,
                      bool   offload,
                      bool   swa_full,
@@ -1246,6 +1246,10 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     n_rs_seq(n_rs_seq),
     rs_idx(n_seq_max, 0),
     rs_max(n_seq_max, 0) {
+
+    if (type_k.initial != type_k.target || type_v.initial != type_v.target) {
+        throw std::runtime_error("DSV4 compressed KV caches require fixed cache types");
+    }
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {

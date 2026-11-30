@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -242,6 +243,15 @@ llama_context::llama_context(
         }
 
         cparams.ctx_other = params.ctx_other;
+
+        auto * ctx_other = cparams.ctx_other;
+        if (ctx_other->memory && ctx_other->memory->get_has_lazy_quant()) {
+            LLAMA_LOG_WARN("%s: converting target KV cache to its final format before sharing it with the assistant\n", __func__);
+            ctx_other->synchronize();
+            ctx_other->memory_update(false);
+            ctx_other->memory->try_lazy_quantize(nullptr);
+            ctx_other->sched_reserve();
+        }
     }
 
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
@@ -547,8 +557,8 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
+            /*.type_k    =*/ { params.type_k_initial, params.type_k },
+            /*.type_v    =*/ { params.type_v_initial, params.type_v },
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -556,6 +566,9 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory && memory->get_has_lazy_quant()) {
+            memory->get_lazy_caches(lazy_caches);
+        }
     }
 
     // init backends
@@ -796,10 +809,17 @@ void llama_context::sched_new(const sched_params & params) {
 }
 
 void llama_context::sched_reserve() {
-    if (!sched_need_reserve) {
+    if (!sched_need_reserve && std::equal(lazy_caches.begin(), lazy_caches.end(),
+            reserved_lazy_initial.begin(), reserved_lazy_initial.end(), [](const llama_kv_cache * kv, bool initial) {
+                return kv->get_has_lazy_quant() == initial;
+            })) {
         return;
     }
 
+    reserved_lazy_initial.clear();
+    for (const auto * kv : lazy_caches) {
+        reserved_lazy_initial.push_back(kv->get_has_lazy_quant());
+    }
     sched_need_reserve = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
@@ -1038,6 +1058,25 @@ uint32_t llama_context::n_threads_batch() const {
 
 llama_memory_t llama_context::get_memory() const {
     return memory.get();
+}
+
+void llama_context::reset_empty_lazy_caches() {
+    if (lazy_caches.empty() || std::any_of(lazy_caches.begin(), lazy_caches.end(), [](const llama_kv_cache * kv) {
+        return !kv->can_reset_lazy_quant();
+    })) {
+        return;
+    }
+
+    bool synced = false;
+    for (auto * kv : lazy_caches) {
+        if (!kv->get_has_lazy_quant()) {
+            if (!synced) {
+                synchronize();
+                synced = true;
+            }
+            kv->reset_lazy_quant();
+        }
+    }
 }
 
 bool llama_context::memory_update(bool optimize) {
@@ -2250,6 +2289,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    reset_empty_lazy_caches();
     sched_reserve();
 
     bool did_optimize = false;
@@ -2285,6 +2325,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                             continue;
                         }
+                    }
+
+                    if (memory->try_lazy_quantize(this)) {
+                        sched_reserve();
+
+                        LLAMA_LOG_DEBUG("%s: retrying batch size %d after lazy KV cache quantization\n", __func__, balloc->get_n_tokens());
+
+                        continue;
                     }
 
                     LLAMA_LOG_WARN("%s: failed to find a memory slot for batch of size %d\n", __func__, balloc->get_n_tokens());
@@ -4495,6 +4543,9 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.type_k_initial              =*/ GGML_TYPE_COUNT,
+        /*.type_v_initial              =*/ GGML_TYPE_COUNT,
+        /*.kv_lazy                     =*/ false,
     };
 
     return result;
@@ -4537,8 +4588,27 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
-        LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+    if (!params.kv_lazy || params.type_k_initial == GGML_TYPE_COUNT) {
+        params.type_k_initial = params.type_k;
+    }
+    if (!params.kv_lazy || params.type_v_initial == GGML_TYPE_COUNT) {
+        params.type_v_initial = params.type_v;
+    }
+    const bool lazy_k = params.type_k_initial != params.type_k;
+    const bool lazy_v = params.type_v_initial != params.type_v;
+    if ((lazy_k || lazy_v) && params.offload_kqv && model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        LLAMA_LOG_ERROR("%s: lazy KV cache conversion does not support tensor-split KV offload\n", __func__);
+        return nullptr;
+    }
+    if ((lazy_k && !llama_kv_cache_type::can_convert(params.type_k_initial, params.type_k)) ||
+        (lazy_v && !llama_kv_cache_type::can_convert(params.type_v_initial, params.type_v))) {
+        LLAMA_LOG_ERROR("%s: lazy KV conversion requires a smaller cache type and does not support FP8 transitions\n", __func__);
+        return nullptr;
+    }
+
+    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) &&
+            (params.type_k != params.type_v || params.type_k_initial != params.type_v_initial)) {
+        LLAMA_LOG_ERROR("%s: model does not support different K and V cache types in either format\n", __func__);
         return nullptr;
     }
 
@@ -4581,13 +4651,13 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+    if ((ggml_is_quantized(params.type_v) || lazy_k || lazy_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
-            LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
+            LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for the requested KV cache formats\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
-            LLAMA_LOG_ERROR("%s: quantized V cache requires flash_attn to be enabled\n", __func__);
+            LLAMA_LOG_ERROR("%s: the requested KV cache formats require flash_attn to be enabled\n", __func__);
             return nullptr;
         }
     }
